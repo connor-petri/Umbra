@@ -1,0 +1,10 @@
+[package]
+name = "renderer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+glam = "0.33.6"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rayon = "1"
+minifb = "0.28"

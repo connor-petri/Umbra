@@ -1,0 +1,320 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{hyperref}
+
+\sisetup{per-mode=symbol}
+
+\newcommand{\vect}[1]{\mathbf{#1}}
+
+\title{Sun Glare and Horizon Placement\\
+       \large Bloom post-processing and the sunrise/sunset camera angle}
+\author{Connor Petri\\CS-116A}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\section{Overview}
+
+The sun is drawn as an emissive sphere at true scale: radius
+\SI{696000}{\kilo\metre} at a distance of \SI{1.496e8}{\kilo\metre}. Two
+changes make it read as a sun in the final images instead of a small hard dot:
+\begin{enumerate}
+  \item \textbf{Bloom}, a post-process in \texttt{Camera::render} that spreads
+        the light of very bright pixels over their neighbours
+        (Section~\ref{sec:bloom}).
+  \item \textbf{Horizon placement}, a correction to the hour angle of the
+        sunrise and sunset cameras so the sun sits on the visible horizon
+        (Section~\ref{sec:horizon}).
+\end{enumerate}
+Neither changes the size of the sun's disc. Section~\ref{sec:size} explains why
+the disc is small and what would change it.
+
+\section{Apparent size of the sun}
+\label{sec:size}
+
+Seen from Earth, the sun has angular radius
+\begin{equation}
+  \alpha = \arcsin\!\left(\frac{R_\odot}{d}\right)
+         = \arcsin\!\left(\frac{696000}{1.496\times10^{8}}\right)
+         \approx \ang{0.267},
+\end{equation}
+so it is about \ang{0.53} across. A camera with vertical field of view
+$\theta$ and image height $H$ pixels has a focal length, measured in pixels, of
+\begin{equation}
+  f = \frac{H/2}{\tan(\theta/2)} ,
+  \label{eq:focal}
+\end{equation}
+and an object of angular radius $\alpha$ at the centre of the frame has a
+diameter of $2 f \tan\alpha$ pixels.
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{lccc}
+    \toprule
+    Camera & $\theta$ & $f$ (px) & Sun diameter (px) \\
+    \midrule
+    Ground cameras (\texttt{day\_camera}) & \ang{60} & 935  & 8.7  \\
+    Orbit cameras                         & \ang{35} & 1713 & 15.9 \\
+    \texttt{sun\_cam}                     & \ang{20} & 3062 & 28.5 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Size of the sun's disc at $H = 1080$.}
+\end{table}
+
+A disc under 9 pixels wide is physically correct for a \ang{60} lens. In a
+photograph taken with such a lens the sun looks much larger because of glare
+in the lens and sensor, which is what bloom imitates. The disc itself only
+grows if the lens is narrowed or the radius is exaggerated.
+
+\section{Bloom}
+\label{sec:bloom}
+
+\subsection{Why it has to run before the tone map}
+
+The renderer computes a radiance $L$ per pixel and converts it to a display
+value with the tone map
+\begin{equation}
+  c = 1 - e^{-E L},
+  \label{eq:tonemap}
+\end{equation}
+where $E$ is the scene exposure. The sun's surface emits roughly $L = 50$, the
+lit ground is at most about $1$, and both come out of
+\eqref{eq:tonemap} as nearly the same white. Once tone-mapped, the image no
+longer records that the sun is fifty times brighter than a white cloud.
+
+Bloom therefore runs on the raw radiance buffer. \texttt{render} now has three
+stages: trace every pixel to $L$, apply bloom to the buffer of $L$ values,
+then apply \eqref{eq:tonemap}.
+
+\subsection{Bright pass}
+
+The first step isolates the light that is bright enough to glare. For a pixel
+with radiance $L = (L_r, L_g, L_b)$, the luminance is
+\begin{equation}
+  Y = 0.2126\,L_r + 0.7152\,L_g + 0.0722\,L_b ,
+\end{equation}
+and only the excess over a threshold $\tau$ is kept. The excess is split
+between the pixel's own colour and a neutral grey of the same luminance:
+\begin{equation}
+  B =
+  \begin{cases}
+    (Y - \tau)\left[\, s\,\dfrac{L}{Y} + (1 - s)\,(1, 1, 1) \right] & Y > \tau, \\[1.5ex]
+    0 & \text{otherwise,}
+  \end{cases}
+  \label{eq:bright}
+\end{equation}
+where $s$ is the glare saturation. Subtracting the threshold, instead of
+keeping the whole pixel, makes the glare fade in smoothly as a pixel crosses
+$\tau$.
+
+The saturation is $s = 0.5$. The sun's emission texture is a deep orange, and
+with $s = 1$ the halo around a white, clipped disc came out rust-coloured
+against a blue sky. Half saturation gives a warm white halo and still lets the
+glare redden at sunrise.
+
+The threshold is specified in exposed units and divided by the exposure:
+\begin{equation}
+  \tau = \frac{\tau_0}{E}, \qquad \tau_0 = 3 .
+  \label{eq:threshold}
+\end{equation}
+At the scene exposure $E = 1$ this gives $\tau = 3$. The brightest thing in
+any frame other than the sun is the lit limb of the atmosphere seen from
+orbit, whose luminance peaks between $2$ and $3$, so only the sun glares. The
+close-up camera \texttt{sun\_orbit} renders at $E = 0.04$, so its threshold is
+$\tau = 75$, above the sun's own radiance of $50$, and nothing blooms; without
+\eqref{eq:threshold} the whole disc would glare and wash out the surface
+texture. If no pixel exceeds $\tau$ the blur is skipped entirely.
+
+\subsection{Gaussian blur}
+
+The bright-pass image is blurred with a Gaussian of standard deviation
+$\sigma$ pixels. The discrete kernel is
+\begin{equation}
+  g_\sigma(i) = \frac{1}{S}\exp\!\left(-\frac{i^2}{2\sigma^2}\right),
+  \qquad i = -r, \dots, r, \qquad r = \lceil 3\sigma \rceil ,
+\end{equation}
+where $S$ normalises the weights to sum to $1$. Cutting the kernel off at
+$3\sigma$ discards less than \SI{0.3}{\percent} of its weight.
+
+A two-dimensional Gaussian is \emph{separable}: blurring every row with
+$g_\sigma$ and then every column of the result with $g_\sigma$ gives the same
+image as the full two-dimensional kernel,
+\begin{equation}
+  (G_\sigma * B)(x, y) = \sum_{j=-r}^{r} g_\sigma(j)
+      \sum_{i=-r}^{r} g_\sigma(i)\, B(x + i,\, y + j) .
+\end{equation}
+This costs $2(2r+1)$ samples per pixel instead of $(2r+1)^2$. For
+$\sigma = 65$ that is 790 samples instead of about \num{156000}.
+
+Samples that fall outside the image are treated as black. A sun close to the
+edge of the frame therefore produces slightly less glare than one in the
+middle.
+
+\subsection{Widths are angles}
+
+Each layer's width is given as an angle $\sigma^\circ$ and converted to pixels
+with the focal length from \eqref{eq:focal}:
+\begin{equation}
+  \sigma = f \tan \sigma^\circ .
+  \label{eq:sigma}
+\end{equation}
+Glare is produced in the lens, so it has a fixed angular size. A narrower lens
+magnifies it together with the sun's disc, and \eqref{eq:sigma} reproduces
+that: the halo keeps the same size relative to the disc on every camera. With
+widths fixed in pixels, the \ang{20} \texttt{sun\_cam} glared about eleven
+times more strongly than the \ang{60} ground cameras, because its disc covers
+eleven times as many pixels.
+
+\subsection{Layers and composite}
+
+A single Gaussian looks like a fuzzy ball. Real glare has a bright core and a
+long faint tail, which is approximated by summing several Gaussians of
+different widths. With layers $(\sigma_k, w_k)$ the final radiance is
+\begin{equation}
+  L' = L + \sum_k w_k \, (G_{\sigma_k} * B) ,
+  \label{eq:composite}
+\end{equation}
+and $L'$ is what goes through the tone map.
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{lcccl}
+    \toprule
+    Layer & $\sigma_k^\circ$ & $\sigma_k$ at \ang{60} (px) & $w_k$ & Purpose \\
+    \midrule
+    Core & \ang{0.3} & 4.9  & 1.2 & enlarges and softens the disc \\
+    Glow & \ang{1.0} & 16.3 & 1.5 & the visible halo \\
+    Haze & \ang{4.0} & 65.4 & 2.0 & wide, faint lift around the sun \\
+    \bottomrule
+  \end{tabular}
+  \caption{\texttt{BLOOM\_LAYERS} in \texttt{src/camera.rs}.}
+  \label{tab:layers}
+\end{table}
+
+Because $B$ is built from the radiance that actually reached the camera, the
+glare inherits part of the atmosphere's reddening: near the horizon the
+transmittance removes blue from the sun's disc, and the bloom around it warms
+with it.
+
+\subsection{Estimating the strength of a layer}
+
+A Gaussian blur conserves the total light in $B$. Writing
+$\Sigma_B = \sum_{\text{pixels}} (Y - \tau)$ for the total excess luminance in
+the frame, a layer much wider than the disc is close to a single Gaussian
+carrying all of that light, whose peak is
+\begin{equation}
+  w \, \frac{\Sigma_B}{2\pi\sigma^2} .
+  \label{eq:peak}
+\end{equation}
+$\Sigma_B$ was measured from the renders at $\tau = 3$:
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{lccccc}
+    \toprule
+    Camera & Peak $Y$ & $\Sigma_B$ & Core & Glow & Haze \\
+    \midrule
+    9am     & 47  & 1909 & 15   & 1.7  & 0.14  \\
+    Sunrise & 9.7 & 189  & 1.5  & 0.17 & 0.014 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Measured brightness of the sun and the peak each layer adds, from
+           \eqref{eq:peak}. The core is narrower than the disc, so its figure
+           is an upper bound.}
+  \label{tab:peaks}
+\end{table}
+
+At 9am the core adds far more than the tone map can show, so it reads as a
+white disc about twice the width of the real one, and the glow and haze form
+the halo around it. At sunrise the long path through the air has cut the
+sun's luminance from $47$ to under $10$, and its glare is a tenth as strong:
+a soft core and little else. That is the physically consistent result, and it
+is why the low sun can be looked at while the midday sun cannot.
+
+\subsection{Tuning}
+
+The values above were chosen by rendering and comparing the 9am, sunrise,
+sunset and \texttt{sun\_cam} images.
+\begin{itemize}
+  \item Raise or lower a layer's $w_k$ to change how bright that part of the
+        glare is.
+  \item Raise $\sigma_k^\circ$ to spread the glare further; by
+        \eqref{eq:peak} the peak falls with $\sigma_k^2$, so $w_k$ usually has
+        to rise with it.
+  \item Keep $\tau_0$ at $3$ or above: at $2$ the atmosphere's limb starts
+        to glow in the orbit shots.
+  \item Raise $s$ for a more coloured halo, lower it for a whiter one.
+  \item For more glare at sunrise specifically, raise the sun's emission
+        strength: that lifts the reddened disc further above the threshold.
+        The exposure of \texttt{sun\_orbit} then has to fall by the same
+        factor.
+\end{itemize}
+
+\section{Horizon placement}
+\label{sec:horizon}
+
+\subsection{The hour angle}
+
+The ground cameras are placed by \texttt{day\_camera}, which takes an hour
+angle $H$. With $\vect{s}$ the unit direction to the sun and $\vect{p}$ a unit
+vector on the terminator, the camera's local vertical is
+\begin{equation}
+  \vect{u} = \vect{p}\cos H + \vect{s}\sin H ,
+\end{equation}
+and the camera stands at altitude $h = \SI{10}{\kilo\metre}$ along it. Since
+$\vect{s}\cdot\vect{u} = \sin H$, the sun's elevation above the camera's
+\emph{level} direction is exactly $H$ in the morning, and $\ang{180} - H$ in
+the evening.
+
+\subsection{Horizon dip}
+
+An elevation of zero is not the visible horizon. A camera at altitude $h$
+above a sphere of radius $R$ sees the horizon where its line of sight is
+tangent to the sphere, which is below level by the \emph{dip} angle
+\begin{equation}
+  \delta = \arccos\!\left(\frac{R}{R + h}\right) \approx \sqrt{\frac{2h}{R}} .
+  \label{eq:dip}
+\end{equation}
+For $R = \SI{6371}{\kilo\metre}$ and $h = \SI{10}{\kilo\metre}$,
+$\delta \approx \ang{3.21}$.
+
+The centre of the sun is therefore $H + \delta$ above the visible horizon.
+Using the focal length from \eqref{eq:focal}, the gap in pixels is
+$f \tan(H + \delta)$.
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{lccc}
+    \toprule
+    Setting & $H$ & Sun above horizon & Gap (px) \\
+    \midrule
+    Original & \ang{0}    & \ang{3.21} & 52 \\
+    Tried    & \ang{-2.5} & \ang{0.71} & 12 \\
+    Chosen   & \ang{-1.5} & \ang{1.71} & 28 \\
+    \bottomrule
+  \end{tabular}
+  \caption{Sunrise camera, $\theta = \ang{60}$, $H = 1080$ px.}
+\end{table}
+
+With $H = \ang{0}$ the ``sunrise'' showed the sun six disc-widths above the
+horizon. Lowering it trades position against brightness, because the camera
+moves into the night side as $H$ falls: at $H = \ang{-2.5}$ the sun sat almost
+on the horizon, but the ground and most of the sky had gone dark and the disc
+was a dim red dot below the bloom threshold. $H = \ang{-1.5}$ puts the sun
+three disc-widths above the horizon, just over the orange band, while keeping
+it bright enough to glare. The sunset camera uses the mirror value,
+$H = \ang{181.5}$.
+
+\subsection{What is not modelled}
+
+Rays travel in straight lines through the atmosphere. In the real atmosphere
+refraction bends light around the curve of the Earth, lifting the sun by about
+half a degree at the horizon and flattening its disc; neither effect appears
+here.
+
+\end{document}
